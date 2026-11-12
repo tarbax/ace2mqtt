@@ -1,6 +1,6 @@
 name: "ace2mqtt"
 slug: "ace2mqtt"
-version: "0.2.0-beta.7"
+version: "0.2.0-beta.8"
 description: "Lees Alfen laadpaalstatus uit en publiceer die via MQTT met Home Assistant Discovery."
 url: "https://github.com/tarbax/ace2mqtt/tree/main/ace2mqtt"
 arch:
@@ -18,6 +18,7 @@ options:
     password: ""
     http: false
     socket: 1
+    persistent_connection: false
   mqtt:
     host: "core-mosquitto"
     port: 1883
@@ -28,6 +29,7 @@ options:
     current_max: 32
     comfort_power_max_kw: 4.0
     poll_interval: 10
+    control_interval: 30
     offline_after: 300
     meter_current_max: 63
   evcc:
@@ -44,6 +46,7 @@ schema:
     password: password
     http: bool
     socket: int(1,2)
+    persistent_connection: bool
   mqtt:
     host: str
     port: port
@@ -55,7 +58,8 @@ schema:
     current_min: int(1,64)
     current_max: int(1,64)
     comfort_power_max_kw: float(1.35,11)
-    poll_interval: int(5,300)
+    poll_interval: int(1,300)
+    control_interval: int(5,3600)
     offline_after: int(0,3600)
     meter_current_max: int(1,100)
   evcc:

@@ -55,6 +55,7 @@ required; everything else has a sensible default.
 | `charger.username` / `charger.password` | `admin` / – | Charger credentials. |
 | `charger.http` | `false` | Use plain HTTP instead of HTTPS. |
 | `charger.socket` | `1` | Socket (1 or 2) that the controls and RFID detection apply to. |
+| `charger.persistent_connection` | `false` | Keep one logged-in connection open instead of connecting for every request. See [Persistent connection](#persistent-connection). |
 
 ### MQTT
 
@@ -75,7 +76,8 @@ Supervisor's MQTT service, so the Mosquitto add-on needs no configuration.
 | `limits.current_min` / `limits.current_max` | `6` / `32` | Range of the charging-current control in ampere (1–64). The charger's station-wide limit lowers the maximum further, live. |
 | `limits.comfort_power_max_kw` | `4.0` | Upper end of the Comfort power control, 1.35–11 kW in steps of 0.05. |
 | `limits.meter_current_max` | `63` | Upper bound (1–100 A) for the two smart-meter controls below. Set it to your main fuse rating. |
-| `limits.poll_interval` | `10` | Seconds to wait between polls (5–300). A delay after a poll completes, not a fixed sampling period. |
+| `limits.poll_interval` | `10` | Seconds to wait between status polls (1–300). A delay after a poll completes, not a fixed sampling period. Below 5 s requires `charger.persistent_connection`; without it 5 s is used. |
+| `limits.control_interval` | `30` | Seconds between read-backs of the control states (current, charging mode, socket, override, Comfort power, Green share) to pick up changes made elsewhere. Own changes are read back immediately. |
 | `limits.offline_after` | `300` | Seconds of failed polls before the entities become unavailable. During a shorter outage (for example a TLS handshake timeout) they keep their last value; *Last successful poll* shows the staleness. `0` marks them unavailable immediately. |
 
 ### evcc (optional)
@@ -134,7 +136,26 @@ All entities belong to the device **Alfen charger**, which links to the
 charger's own web interface. Entity names are relative to the device. Entity
 and unique IDs are stable between versions.
 
-### Smart meter controls
+### Persistent connection
+
+By default every request starts `alfenctl`, which opens an HTTPS connection,
+logs in, runs one command and logs out. With `charger.persistent_connection:
+true` the add-on runs the same `alfenctl` commands in-process over one
+logged-in connection that stays open:
+
+- no TLS handshake and login per request, so polls are faster and the charger
+  is less likely to time out;
+- `limits.poll_interval` can go down to 1 second;
+- if the session lapses, `alfenctl` logs in again; on a connection error the
+  connection is dropped and re-opened on the next request; on shutdown the
+  add-on logs out.
+
+**Trade-off:** the charger serves only one connection at a time. While the
+add-on holds it, other local clients (ACE Service Installer, another Home
+Assistant integration talking to the charger directly) cannot connect. Turn
+the option off when you need them. The cloud-based apps are not affected.
+
+## Smart meter controls
 
 With `meter_controls: true` two extra number entities (category *Configuration*,
 entered in a box, not a slider) can change load-balancing settings of the charger:
@@ -199,8 +220,8 @@ stops or cannot read the charger (MQTT last-will plus an explicit `offline`).
   A failed write or an unreadable value never echoes the request.
 - Retained control messages are ignored, so a broker restart cannot replay
   an old command.
-- Control states are also refreshed every third poll to pick up changes made
-  elsewhere, for example in the Alfen app.
+- Control states are also refreshed every `limits.control_interval` seconds to
+  pick up changes made elsewhere, for example in the Alfen app.
 - The legacy button-style topics (`socket_enable`, `socket_disable`,
   `direct_start_on`, `direct_start_off`, payload `PRESS`) are still accepted
   but no longer discovered.
@@ -268,8 +289,9 @@ for the next session instead of risking an old card.
 - Tested against the output of a real charger for parsing, but not end to end:
   writes, MQTT/Home Assistant behaviour and the evcc password login are only
   covered by unit tests against the pinned `alfenctl` CLI.
-- Every control readback and the status call run one `alfenctl` process each,
-  serialised on the charger connection (Comfort power and Green share share one call).
+- Without the persistent connection, every control readback and the status call
+  run one `alfenctl` process (and charger connection) each, serialised
+  (Comfort power and Green share share one call).
 - RFID is derived from transactions: rejected scans and cards the charger does
   not record cannot be identified, and a short authorisation can fall between
   polls.

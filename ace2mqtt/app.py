@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Poll and control an Alfen charger through MQTT + Home Assistant Discovery."""
+import contextlib
+import io
 import json
 import logging
 import math
@@ -10,6 +12,7 @@ import signal
 import subprocess
 import threading
 import time
+import types
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
@@ -19,6 +22,10 @@ import requests
 
 LOG = logging.getLogger("ace2mqtt")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# With the persistent connection alfenctl's HTTP client runs in this process;
+# httpx logs every request at INFO, which would flood the add-on log.
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 ALFEN_LOCK = threading.RLock()
 RFID_PULSE_LOCK = threading.Lock()
 RFID_PULSE_TIMERS = {}
@@ -27,9 +34,10 @@ RFID_SEARCH_SECONDS = 180
 # alfenctl loadbalancing.SOLAR_MODES; --solar-mode expects an integer.
 SOLAR_MODE_VALUES = {"off": "0", "comfort": "1", "green": "2"}
 STOP = threading.Event()
-# Control readbacks cost one alfenctl process each; external changes (for
-# example from the Alfen app) are picked up every Nth poll, own writes at once.
-CONTROL_POLL_EVERY = 3
+# Without the persistent connection every poll opens a new charger connection,
+# so polling faster than this only adds TLS handshakes the charger struggles with.
+MIN_POLL_SECONDS = 5
+MIN_POLL_SECONDS_PERSISTENT = 1
 RFID_RETRY_SECONDS = 15
 MAX_BACKOFF_SECONDS = 30
 # alfenctl repeats the same warning on every call; log each distinct one once per hour.
@@ -68,13 +76,15 @@ OPTION_MAP = {
     "evcc_password": ("evcc", "password"),
     "offline_after": ("limits", "offline_after"),
     "meter_current_max": ("limits", "meter_current_max"),
+    "persistent_connection": ("charger", "persistent_connection"),
+    "control_interval": ("limits", "control_interval"),
 }
 DEFAULTS = {
     "charger_username": "admin", "charger_password": "", "charger_http": False, "socket_number": 1,
     "mqtt_host": "core-mosquitto", "mqtt_port": 1883, "mqtt_username": "", "mqtt_password": "",
     "mqtt_topic_prefix": "ace2mqtt", "discovery_prefix": "homeassistant",
     "current_min": 6, "current_max": 32, "comfort_power_max_kw": 4.0, "poll_interval": 10,
-    "offline_after": 300, "meter_current_max": 63,
+    "offline_after": 300, "meter_current_max": 63, "persistent_connection": False, "control_interval": 30,
     "evcc_base_url": "", "evcc_loadpoint_id": 1, "evcc_password": "",
 }
 
@@ -121,6 +131,11 @@ def validate_options(cfg):
             raise ValueError
     except (TypeError, ValueError):
         raise ValueError("limits.offline_after must be a non-negative number of seconds") from None
+    try:
+        if not 1 <= int(cfg.get("poll_interval", 10)) <= 300 or not 5 <= int(cfg.get("control_interval", 30)) <= 3600:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("limits.poll_interval must be 1-300 s and limits.control_interval 5-3600 s") from None
     try:
         if not 1 <= int(cfg.get("meter_current_max", 63)) <= METER_CURRENT_CEILING:
             raise ValueError
@@ -184,19 +199,103 @@ def log_alfen_warning(message):
             "it does not stop ace2mqtt from working)") if "not licensed" in message else ""
     LOG.warning("alfenctl: %s%s; repeats are logged at debug level", message, hint)
 
+def _alfen_cli():
+    """alfenctl's own command dispatch pieces, imported only when the persistent connection is used."""
+    from alfenctl.cli.commands import COMMANDS
+    from alfenctl.cli.main import _translate
+    from alfenctl.cli.parser import build_parser, insert_default_action
+    from alfenctl.cli.target import open_charger
+    return types.SimpleNamespace(COMMANDS=COMMANDS, translate=_translate, build_parser=build_parser,
+                                 insert_default_action=insert_default_action, open_charger=open_charger)
+
+class PersistentAlfen:
+    """Run alfenctl commands in-process over one logged-in charger connection.
+
+    alfenctl's CLI opens a connection, logs in, runs one command and logs out
+    again. The charger serves a single connection at a time, so with
+    charger.persistent_connection the add-on keeps that connection (and its
+    session) open and runs the same command handlers on it. Their output is
+    the CLI's own text, so every parser keeps working unchanged. alfenctl
+    re-logs-in when the session lapses; any transport error drops the
+    connection and the next command opens a fresh one.
+    """
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.charger = None
+        self.cli = None
+
+    def run(self, *args):
+        """Return (stdout, stderr) of one alfenctl command; raise RuntimeError on failure."""
+        if self.cli is None:
+            self.cli = _alfen_cli()
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                parser = self.cli.build_parser()
+                parsed = parser.parse_args(self.cli.insert_default_action(alfen_command(self.cfg, *args)[1:]))
+                if self.charger is None:
+                    self.charger = self.cli.open_charger(parsed, parser, login=True)
+                    if self.charger is None:
+                        raise RuntimeError(err.getvalue().strip() or "alfenctl could not open the charger")
+                    LOG.info("Opened persistent charger connection")
+                code = self.cli.COMMANDS[parsed.command].run(self.charger, parsed)
+        except (Exception, SystemExit) as exc:
+            self.close(logout=False)
+            message = None if isinstance(exc, SystemExit) else self.cli.translate(exc)
+            raise RuntimeError(message or err.getvalue().strip() or str(exc) or type(exc).__name__) from exc
+        if code:
+            raise RuntimeError(err.getvalue().strip() or f"alfenctl exited {code}")
+        return out.getvalue(), err.getvalue()
+
+    def close(self, logout=True):
+        """Release the charger's single connection slot (logging out when it still answers)."""
+        charger, self.charger = self.charger, None
+        if charger is None:
+            return
+        try:
+            if logout:
+                charger.logout()
+            charger.close()
+        except Exception as exc:
+            LOG.debug("Closing charger connection: %s", exc)
+
+PERSISTENT_SESSION = None
+
+def persistent_session(cfg):
+    global PERSISTENT_SESSION
+    if PERSISTENT_SESSION is None:
+        PERSISTENT_SESSION = PersistentAlfen(cfg)
+    return PERSISTENT_SESSION
+
+def close_persistent_session():
+    global PERSISTENT_SESSION
+    with ALFEN_LOCK:
+        if PERSISTENT_SESSION is not None:
+            PERSISTENT_SESSION.close()
+            PERSISTENT_SESSION = None
+
 def run_alfen(cfg, *args, timeout=30):
     # alfenctl talks to one charger over TCP; serialize polling and control so
     # concurrent requests cannot overlap on the charger connection.
     with ALFEN_LOCK:
         started = time.monotonic()
-        result = subprocess.run(alfen_command(cfg, *args), capture_output=True, text=True, timeout=timeout)
-    LOG.debug("alfenctl %s -> exit %s in %.1fs", " ".join(args), result.returncode, time.monotonic() - started)
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or f"alfenctl exited {result.returncode}")
-    for line in result.stderr.splitlines():
+        if cfg.get("persistent_connection"):
+            # Timeouts are alfenctl's own per request (30 s, 10 s to connect).
+            try:
+                stdout, stderr = persistent_session(cfg).run(*args)
+            finally:
+                LOG.debug("alfenctl %s (persistent) in %.1fs", " ".join(args), time.monotonic() - started)
+        else:
+            result = subprocess.run(alfen_command(cfg, *args), capture_output=True, text=True, timeout=timeout)
+            LOG.debug("alfenctl %s -> exit %s in %.1fs", " ".join(args), result.returncode,
+                      time.monotonic() - started)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or f"alfenctl exited {result.returncode}")
+            stdout, stderr = result.stdout, result.stderr
+    for line in stderr.splitlines():
         if line.lower().startswith("warning:"):
             log_alfen_warning(line.removeprefix("warning:").strip())
-    return result.stdout
+    return stdout
 
 def run_status(cfg):
     try:
@@ -1082,7 +1181,7 @@ class PollState:
         self.connected_at = None
         self.baseline_offset = None
         self.baseline_needed = True
-        self.polls = 0
+        self.next_controls = 0
 
 def poll_once(client, cfg, poll):
     status = run_status(cfg)
@@ -1104,14 +1203,16 @@ def poll_once(client, cfg, poll):
     elif not active and poll.baseline_needed:
         poll.baseline_offset = read_transaction_offset(cfg)
         poll.baseline_needed = False
-    if poll.polls % CONTROL_POLL_EVERY == 0:
+    # Control states change rarely (own writes are read back at once), so they
+    # are refreshed on their own, slower schedule: limits.control_interval.
+    if now >= poll.next_controls:
+        poll.next_controls = now + int(cfg.get("control_interval", 30))
         publish_current_readback(client, cfg)
         if cfg.get("solar_controls", True):
             publish_solar_mode_readback(client, cfg)
             publish_solar_properties_readback(client, cfg)
         publish_socket_readback(client, cfg)
         publish_override_readback(client, cfg)
-    poll.polls += 1
     client.publish(f"{cfg['mqtt_topic_prefix'].strip('/')}/state/last_poll",
                    datetime.now().astimezone().isoformat(timespec="seconds"), qos=1, retain=True)
     client.publish(f"{cfg['mqtt_topic_prefix'].strip('/')}/availability", "online", qos=1, retain=True)
@@ -1122,6 +1223,11 @@ def publish_offline(client, cfg):
         info.wait_for_publish(timeout=2)
     except Exception:
         pass
+
+def effective_poll_interval(cfg):
+    """The poll delay actually used: at least 1 s with the persistent connection, else 5 s."""
+    floor = MIN_POLL_SECONDS_PERSISTENT if cfg.get("persistent_connection") else MIN_POLL_SECONDS
+    return max(floor, int(cfg["poll_interval"]))
 
 def stop_handler(_signum, _frame):
     STOP.set()
@@ -1135,6 +1241,12 @@ def main():
     # Home Assistant stops add-ons with SIGTERM; as PID 1 we must handle it explicitly.
     signal.signal(signal.SIGTERM, stop_handler)
     signal.signal(signal.SIGINT, stop_handler)
+    interval = effective_poll_interval(cfg)
+    if interval != int(cfg["poll_interval"]):
+        LOG.warning("limits.poll_interval below %s s needs charger.persistent_connection; using %s s",
+                    MIN_POLL_SECONDS, interval)
+    if cfg.get("persistent_connection"):
+        LOG.info("Persistent charger connection enabled; other local clients cannot connect meanwhile")
     client = None
     poll = PollState()
     failures = 0
@@ -1151,7 +1263,7 @@ def main():
             failures = 0
             failing_since = None
             marked_offline = False
-            delay = int(cfg["poll_interval"])
+            delay = interval
         except Exception as exc:
             failures += 1
             LOG.error("Polling/publishing failed: %s", exc)
@@ -1165,6 +1277,7 @@ def main():
             # Keep MQTT and the session state; only back off from the failing side.
             delay = min(MAX_BACKOFF_SECONDS, 10 * 2 ** min(failures - 1, 3))
         STOP.wait(delay)
+    close_persistent_session()
     if client:
         publish_offline(client, cfg)
         client.loop_stop()

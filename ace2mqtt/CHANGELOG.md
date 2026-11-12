@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0-beta.8
+
+- New `charger.persistent_connection` (default off): run `alfenctl` commands in-process over one logged-in charger connection instead of a new connection per request. The charger serves one connection at a time, so other local clients cannot connect while it is on.
+- `limits.poll_interval` can go down to 1 s with the persistent connection (5 s minimum without it).
+- New `limits.control_interval` (default 30 s): control states are refreshed on their own schedule instead of every third poll.
+
 ## 0.2.0-beta.7
 
 - Merged `main` into `beta` (flat legacy options stay removed).

@@ -140,6 +140,24 @@ Random delay  0 s (below the compliant 600 s)
         self.assertEqual(app.parse_comfort_power(comfort), '2')
         self.assertEqual(app.parse_green_share(green), '25')
 
+    def test_persistent_connection_uses_existing_alfenctl_dispatch(self):
+        cli = app._alfen_cli()
+        parser = cli.build_parser()
+        for command in [('status', '--json'), ('current',), ('lb',), ('get', '3280_3', '3280_2'),
+                        ('socket', 'show', '2'), ('direct-start', 'show'), ('socket', 'disable', '2', '--yes'),
+                        ('lb', 'set', '--safe-current', '6'), ('current', 'set', '16', '--socket', '2'),
+                        ('transactions', '--json', '--since', 'today', '--socket', '2')]:
+            with self.subTest(command=command):
+                args = parser.parse_args(cli.insert_default_action(app.alfen_command(CFG, *command)[1:]))
+                self.assertTrue(callable(cli.COMMANDS[args.command].run))
+        import inspect
+        from alfenctl.charger import AlfenCharger
+        self.assertIn('login', inspect.signature(cli.open_charger).parameters)
+        for method in ('logout', 'close'):
+            self.assertTrue(callable(getattr(AlfenCharger, method)))
+        import httpx
+        self.assertIn('cannot reach the charger', cli.translate(httpx.ConnectTimeout('timed out')))
+
     def test_successful_cli_warnings_are_not_lost(self):
         result = SimpleNamespace(returncode=0, stdout='result', stderr='warning: no profile installed\n')
         with patch('app.subprocess.run', return_value=result), self.assertLogs(app.LOG, level='WARNING') as logs:
@@ -167,6 +185,8 @@ Random delay  0 s (below the compliant 600 s)
             stack.enter_context(patch('app.publish_discovery'))
             stack.enter_context(patch('app.read_transaction_offset', return_value=-1))
             stack.enter_context(patch.object(app.STOP, 'wait', side_effect=wait))
+            clock = iter(range(0, 100000, 10))  # every poll is 10 s later
+            stack.enter_context(patch('app.time.monotonic', side_effect=lambda: next(clock)))
             mocks = [stack.enter_context(patch(f'app.publish_{name}_readback', return_value=True)) for name in readers]
             try:
                 app.main()
@@ -174,10 +194,10 @@ Random delay  0 s (below the compliant 600 s)
                 app.STOP.clear()
         return client, connect_mock, mocks
 
-    def test_controls_are_refreshed_every_nth_poll(self):
+    def test_controls_are_refreshed_every_control_interval(self):
         _, _, mocks = self._run_main([None, None, None], lambda _cfg: {'sockets': []})
         for reader in mocks:
-            self.assertEqual(reader.call_count, 2)  # polls 0 and 3 of 4
+            self.assertEqual(reader.call_count, 2)  # polls at 0 s and 30 s of 0/10/20/30 s
 
     def test_poll_failure_keeps_mqtt_client_and_session_state(self):
         calls = iter([{'sockets': []}, RuntimeError('charger timeout'), {'sockets': []}])

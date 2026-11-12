@@ -21,6 +21,9 @@ configuration:
       socket:
         name: Socket
         description: Socket (1 or 2) that the controls and RFID detection apply to.
+      persistent_connection:
+        name: Persistent connection
+        description: Keep one logged-in connection to the charger open instead of connecting for every request. Faster and lighter on the charger, and allows polling down to 1 s, but the charger serves only one connection, so other local tools (ACE Service Installer, other integrations) cannot connect while it is on.
   mqtt:
     name: MQTT
     description: Leave host at core-mosquitto with an empty username to use the Mosquitto add-on automatically.
@@ -58,7 +61,10 @@ configuration:
         description: Upper end of the Comfort power control, 1.35-11 kW in steps of 0.05.
       poll_interval:
         name: Poll interval (s)
-        description: Seconds to wait between polls of the charger.
+        description: Seconds to wait between status polls (1-300). Below 5 s needs the persistent connection; without it 5 s is used.
+      control_interval:
+        name: Control refresh interval (s)
+        description: How often the control states (current, charging mode, socket, ...) are read back to pick up changes made elsewhere. Own changes are read back immediately.
       offline_after:
         name: Unavailable after (s)
         description: Entities keep their last value during a short charger outage and only become unavailable after this many seconds of failed polls. 0 marks them unavailable immediately.

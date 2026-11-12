@@ -1,4 +1,5 @@
 import json
+import sys
 import types
 import unittest
 import unittest.mock
@@ -170,6 +171,120 @@ class MeterControlTests(unittest.TestCase):
         for bad in (0, 101, "x"):
             with self.assertRaises(ValueError):
                 app.validate_options({**CFG, "meter_current_max": bad})
+
+
+class FakeCommand:
+    def __init__(self, behaviour):
+        self.behaviour = behaviour
+        self.calls = []
+
+    def run(self, charger, args):
+        self.calls.append((charger, args))
+        return self.behaviour(charger, args)
+
+
+class PersistentConnectionTests(unittest.TestCase):
+    CFG = {**CFG, "persistent_connection": True}
+
+    def setUp(self):
+        app.close_persistent_session()
+        self.charger = Mock(name="charger")
+        self.opened = []
+
+        def open_charger(args, parser, login):
+            self.opened.append(login)
+            return self.charger
+
+        def behaviour(_charger, args):
+            print(f"output of {args.command}")
+            print("warning: something to note", file=sys.stderr)
+            return 0
+
+        self.command = FakeCommand(behaviour)
+        parser = Mock()
+        parser.parse_args.side_effect = lambda argv: types.SimpleNamespace(command=argv[0], argv=argv)
+        self.cli = types.SimpleNamespace(
+            COMMANDS={"status": self.command, "current": self.command},
+            translate=lambda exc: f"translated: {exc}" if isinstance(exc, OSError) else None,
+            build_parser=lambda: parser, insert_default_action=lambda argv: argv, open_charger=open_charger)
+        patcher = patch("app._alfen_cli", return_value=self.cli)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(app.close_persistent_session)
+
+    def test_one_connection_is_reused_and_output_is_captured(self):
+        with patch("app.subprocess.run") as run, self.assertLogs(app.LOG, level="WARNING") as logs:
+            app.WARNING_LAST_LOGGED.clear()
+            self.assertEqual(app.run_alfen(self.CFG, "status", "--json"), "output of status\n")
+            self.assertEqual(app.run_alfen(self.CFG, "current"), "output of current\n")
+        run.assert_not_called()
+        self.assertEqual(self.opened, [True])
+        self.assertEqual(len(self.command.calls), 2)
+        self.assertIs(self.command.calls[1][0], self.charger)
+        self.assertEqual(self.command.calls[0][1].argv[:2], ["status", "--json"])
+        self.assertIn("--station", self.command.calls[0][1].argv)
+        self.assertIn("something to note", logs.output[0])
+
+    def test_transport_error_drops_connection_and_next_call_reconnects(self):
+        self.command.behaviour = Mock(side_effect=[OSError("handshake timed out"), 0])
+        with self.assertRaisesRegex(RuntimeError, "translated: handshake timed out"):
+            app.run_alfen(self.CFG, "status", "--json")
+        self.charger.close.assert_called_once()
+        self.charger.logout.assert_not_called()
+        app.run_alfen(self.CFG, "status", "--json")
+        self.assertEqual(self.opened, [True, True])
+
+    def test_failed_command_keeps_connection_and_reports_stderr(self):
+        def fail(_charger, _args):
+            print("error: property not found", file=sys.stderr)
+            return 1
+        self.command.behaviour = fail
+        with self.assertRaisesRegex(RuntimeError, "property not found"):
+            app.run_alfen(self.CFG, "current")
+        self.charger.close.assert_not_called()
+
+    def test_unopenable_charger_raises(self):
+        self.cli.open_charger = lambda args, parser, login: None
+        with self.assertRaisesRegex(RuntimeError, "could not open"):
+            app.run_alfen(self.CFG, "status", "--json")
+
+    def test_close_logs_out_and_releases_the_charger(self):
+        app.run_alfen(self.CFG, "status", "--json")
+        app.close_persistent_session()
+        self.charger.logout.assert_called_once()
+        self.charger.close.assert_called_once()
+        self.assertIsNone(app.PERSISTENT_SESSION)
+
+    def test_http_client_request_logging_is_quiet(self):
+        import logging
+        for name in ("httpx", "httpcore"):
+            self.assertGreaterEqual(logging.getLogger(name).getEffectiveLevel(), logging.WARNING)
+
+    def test_disabled_option_keeps_using_the_cli_process(self):
+        result = types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        with patch("app.subprocess.run", return_value=result) as run:
+            self.assertEqual(app.run_alfen(CFG, "status"), "ok")
+        run.assert_called_once()
+        self.assertEqual(self.opened, [])
+
+
+class PollIntervalTests(unittest.TestCase):
+    def test_fast_polling_needs_the_persistent_connection(self):
+        self.assertEqual(app.effective_poll_interval({**CFG, "poll_interval": 2}), 5)
+        self.assertEqual(app.effective_poll_interval({**CFG, "poll_interval": 2, "persistent_connection": True}), 2)
+        self.assertEqual(app.effective_poll_interval({**CFG, "poll_interval": 20}), 20)
+
+    def test_interval_options_are_validated(self):
+        base = {**CFG, "poll_interval": 10}
+        app.validate_options({**base, "control_interval": 30})
+        for bad in ({"poll_interval": 0}, {"poll_interval": 301}, {"control_interval": 4}, {"control_interval": 3601}):
+            with self.assertRaises(ValueError):
+                app.validate_options({**base, **bad})
+
+    def test_defaults(self):
+        cfg = app.normalize_options({"charger": {"host": "h"}})
+        self.assertFalse(cfg["persistent_connection"])
+        self.assertEqual(cfg["control_interval"], 30)
 
 
 class OutageToleranceTests(unittest.TestCase):
