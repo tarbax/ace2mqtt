@@ -1,7 +1,7 @@
 name: "ace2mqtt"
 slug: "ace2mqtt"
-version: "0.2.0-beta.6"
-description: "Lees Alfen laadpaalstatus uit en publiceer die via MQTT met Home Assistant Discovery."
+version: "0.2.0-beta.7"
+description: "Read and control an Alfen EV charger through MQTT with Home Assistant Discovery."
 url: "https://github.com/tarbax/ace2mqtt/tree/main/ace2mqtt"
 arch:
   - amd64
@@ -33,6 +33,7 @@ options:
     loadpoint: 1
     vehicles: []
   solar_controls: true
+  charger_log: true
   log_level: "info"
 schema:
   charger:
@@ -63,4 +64,5 @@ schema:
       - uid: str
         vehicle: str
   solar_controls: bool
+  charger_log: bool
   log_level: list(debug|info|warning|error)

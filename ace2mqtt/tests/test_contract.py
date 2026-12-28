@@ -33,6 +33,7 @@ class UpstreamContractTests(unittest.TestCase):
             ('get', '3280_3'), ('get', '3280_2'),
             ('socket', 'show', '2'), ('direct-start', 'show'),
             ('transactions', '--json', '--since', 'today', '--socket', '2'),
+            ('log', '-', '--since', app.CHARGER_LOG_WINDOW),
         ]
         for name, payload in [('socket', 'ON'), ('socket', 'OFF'),
                               ('charging_profile_override', 'ON'), ('charging_profile_override', 'OFF'),
@@ -49,6 +50,22 @@ class UpstreamContractTests(unittest.TestCase):
                 args = parser.parse_args(insert_default_action(app.alfen_command(CFG, *command)[1:]))
                 self.assertEqual(args.station, 'ace2mqtt')
                 self.assertEqual(args.port, 443)
+
+    def test_charger_log_from_upstream_log_command(self):
+        from alfenctl.cli.commands.logs import cmd_log
+        page = ("2187024_2099-01-01T10:00:01.001Z:ERROR:p1meter.c:211:\x1b[31mP1 telegram timeout\x1b[0m\n"
+                "2187008_2099-01-01T10:00:02.500Z:INFO:socket.c:88:Charging started\n")
+        charger = Mock()
+        charger.fetch_log.side_effect = lambda offset=0, lines=None: page if offset == 0 else ""
+        charger.info.return_value = SimpleNamespace(object_id="ACE0000", family="NG9", firmware_version=None)
+        args = build_parser().parse_args(insert_default_action(
+            app.alfen_command(CFG, 'log', '-', '--since', app.CHARGER_LOG_WINDOW)[1:]))
+        with patch('alfenctl.cli.commands.logs._log_page_lines', return_value=("ACE0000", None)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            output = capture(cmd_log, charger, args)
+        lines = app.parse_charger_log(output)
+        self.assertEqual([(ln['kind'], ln['category'], ln['message']) for ln in lines],
+                         [('ERROR', 'meter', 'P1 telegram timeout'), ('INFO', 'charging', 'Charging started')])
 
     def test_current_from_upstream_formatter(self):
         output = capture(print_rows, 'Charging current limits', controls.format_current(

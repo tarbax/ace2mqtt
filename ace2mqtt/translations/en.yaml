@@ -81,6 +81,9 @@ configuration:
   solar_controls:
     name: Solar controls
     description: Show Comfort power, Green share and Charging mode. Turn off when the firmware does not support them.
+  charger_log:
+    name: Charger event log
+    description: Read the charger's own event log about once a minute. Errors and warnings (for example P1/smart meter or charging problems) appear in this add-on's log, as "Last charger error/warning", "Last meter log event" and "Last charging log event" sensors, and as a "Charger log" event entity for automations.
   log_level:
     name: Log level
-    description: Use debug to log every alfenctl call when troubleshooting.
+    description: Use debug to log every alfenctl call, and every charger log line, when troubleshooting.

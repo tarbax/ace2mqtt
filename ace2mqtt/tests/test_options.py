@@ -17,7 +17,7 @@ GROUPED = {
     "mqtt": {"host": "broker", "port": 1883, "topic_prefix": "alfen", "discovery_prefix": "homeassistant"},
     "limits": {"current_min": 6, "current_max": 16, "comfort_power_max_kw": 4.0, "poll_interval": 15},
     "evcc": {"url": "http://evcc:7070", "loadpoint": 2, "vehicles": [{"uid": "04:AA", "vehicle": "car"}]},
-    "solar_controls": False, "log_level": "debug",
+    "solar_controls": False, "charger_log": False, "log_level": "debug",
 }
 
 
@@ -31,6 +31,7 @@ class OptionNormalisationTests(unittest.TestCase):
         self.assertEqual(cfg["uid_vehicle_map"], {"04:AA": "car"})
         self.assertEqual(app.uid_vehicle_map(cfg), {"04AA": "car"})
         self.assertFalse(cfg["solar_controls"])
+        self.assertFalse(cfg["charger_log"])
         self.assertEqual(cfg["log_level"], "debug")
         app.validate_options(cfg)
 
@@ -44,6 +45,7 @@ class OptionNormalisationTests(unittest.TestCase):
         cfg = app.normalize_options({"charger": {"host": "h"}})
         self.assertEqual((cfg["mqtt_username"], cfg["evcc_base_url"], cfg["log_level"]), ("", "", "info"))
         self.assertTrue(cfg["solar_controls"])
+        self.assertTrue(cfg["charger_log"])
         self.assertEqual(cfg["uid_vehicle_map"], {})
 
     def test_flat_options_do_not_override_grouped_values(self):
@@ -160,7 +162,7 @@ class AddonManifestTests(unittest.TestCase):
             self.assertIn(name, self.config["options"][section])
 
     def test_only_current_groups_and_general_options_are_exposed(self):
-        expected = {"charger", "mqtt", "limits", "evcc", "solar_controls", "log_level"}
+        expected = {"charger", "mqtt", "limits", "evcc", "solar_controls", "charger_log", "log_level"}
         self.assertEqual(set(self.config["schema"]), expected)
         self.assertEqual(set(self.config["options"]), expected)
         translations = yaml.safe_load((ADDON / "translations" / "en.yaml").read_text())["configuration"]
@@ -177,7 +179,7 @@ class AddonManifestTests(unittest.TestCase):
         for section in ("charger", "mqtt", "limits", "evcc"):
             for name in self.config["schema"][section]:
                 self.assertIn(name, translations[section]["fields"], f"{section}.{name}")
-        for key in ("solar_controls", "log_level"):
+        for key in ("solar_controls", "charger_log", "log_level"):
             self.assertIn(key, translations)
 
 

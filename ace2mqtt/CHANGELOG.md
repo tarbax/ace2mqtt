@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0-beta.7
+
+- Charger event log integration (new option `charger_log`, on by default): the charger's own log is read about once a minute. Errors and warnings appear in the add-on log, as *Last charger error* / *Last charger warning* sensors and as a *Charger log* event entity; P1/smart-meter and charging lines also update *Last meter log event* and *Last charging log event*. `log_level: debug` shows every charger log line. An identical error or warning that keeps coming back is reported at most once every ten minutes.
+- Fix: retry reading the RFID transaction baseline after a failed read. Previously one failure while unplugged meant the next session's card was not recognised and no evcc vehicle was assigned.
+- Fix: log an error when the MQTT broker refuses the connection (for example wrong credentials) instead of reporting "Connected to MQTT".
+- English add-on description; add the EUPL-1.2 license text; CI now also builds the Docker image.
+
 ## 0.2.0-beta.6
 
 - Remove the old flat configuration fields, their translations and automatic migration. Only the grouped configuration is supported; older installations must enter settings in the grouped layout.

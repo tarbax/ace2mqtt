@@ -117,7 +117,8 @@ and `04AABBCCDDEEFF` are the same card.
 | Option | Default | Description |
 | --- | --- | --- |
 | `solar_controls` | `true` | Show *Comfort charging power*, *Green share* and *Charging mode*. Turn off when the firmware does not support load balancing; the entities are then removed and not polled. |
-| `log_level` | `info` | `debug` logs every `alfenctl` call with its duration; useful when troubleshooting. |
+| `charger_log` | `true` | Read the charger's own event log about once a minute (see [Charger event log](#charger-event-log)). Turn off to save one charger connection per minute; the log entities are then removed. |
+| `log_level` | `info` | `debug` logs every `alfenctl` call with its duration, and every charger log line; useful when troubleshooting. |
 
 ### Upgrading from versions before 0.2
 
@@ -162,15 +163,64 @@ and energy can be used in the Energy dashboard.
 | Maximum station current, Maximum installation current, Safe current limit | diagnostic |
 | Socket *n* display, LED, power state, error code, error, error severity | diagnostic |
 | Last successful poll | diagnostic timestamp; keeps its value while the charger is unreachable |
+| Last charger error, Last charger warning | diagnostic; latest `ERROR` / `WARNING` line of the charger's event log |
+| Last meter log event | diagnostic; latest P1/DSMR, Modbus or other energy-meter log line |
+| Last charging log event | diagnostic; latest log line about a charging session, plug, vehicle or authorisation |
+| Charger log | event entity; fires `error` or `warning` for new such lines in the charger's log |
 
 Fields the charger stops reporting are removed again after three polls without
 them. Unknown fields are still discovered, using a readable name derived from
 the field.
 
+### Charger event log
+
+With `charger_log` on (the default) the add-on reads the charger's own event
+log — the same log the Alfen service installer shows — every sixth poll
+(about once a minute) with `alfenctl log`. Each line is reported once, and an
+identical error or warning that keeps coming back is reported at most once every
+ten minutes (the sensors still follow every line):
+
+- **Add-on log**: `ERROR` lines are logged as warnings and `WARNING` lines as
+  info, prefixed with `charger log [category]`. With `log_level: debug` every
+  other line is shown too.
+- **Sensors**: the message is the state (cut at 255 characters); the
+  attributes hold `time` (UTC), `kind`, `source`, `category` and record `id`.
+  After a restart the sensors are filled from the last hour of the log, without
+  firing events or repeating those lines in the add-on log.
+- **Event entity** *Charger log*: fires `error` or `warning` with the same
+  attributes, for example to notify on P1 meter problems:
+
+  ```yaml
+  triggers:
+    - trigger: state
+      entity_id: event.alfen_charger_charger_log
+      # Do not repeat the last event when the entity becomes available again.
+      not_from: unavailable
+      not_to:
+        - unavailable
+        - unknown
+  conditions:
+    - condition: template
+      value_template: "{{ trigger.to_state.attributes.category == 'meter' }}"
+  actions:
+    - action: notify.notify
+      data:
+        message: "Charger: {{ trigger.to_state.attributes.message }}"
+  ```
+
+Lines are categorised by keywords in their message and source file: `meter`
+(P1, DSMR, SMR, Modbus, HomeWizard, … meter), `charging` (charging, session,
+transaction, plug, vehicle, RFID/NFC, authorisation), `network` (OCPP,
+websocket, network, Wi-Fi, NTP, TLS, …) or `other`. The wording of the log
+lines differs per firmware, so the categories are a best effort.
+
 ### Availability
 
-All entities except *Last successful poll* become unavailable when the add-on
-stops or cannot read the charger (MQTT last-will plus an explicit `offline`).
+Entities become unavailable when the add-on stops, or when it cannot read the
+charger for `limits.offline_after` seconds (MQTT last-will plus an explicit
+`offline`). *Last successful poll* and the four charger log sensors (*Last
+charger error*, *Last charger warning*, *Last meter log event*, *Last charging
+log event*) keep their last value instead.
 
 ## Controls
 
@@ -195,6 +245,8 @@ With the default prefix `ace2mqtt`:
 | --- | --- |
 | `ace2mqtt/availability` | `online` / `offline` (retained, last will). |
 | `ace2mqtt/state/<entity>` | State of an entity (retained, except `rfid_id_pulse`). |
+| `ace2mqtt/state/log_last_*/attributes` | JSON attributes of the charger log sensors (retained). |
+| `ace2mqtt/event/charger_log` | JSON charger log event (`event_type` `error`/`warning`, not retained). |
 | `ace2mqtt/control/<name>` | Command topics: `socket`, `charging_profile_override` (`ON`/`OFF`), `current`, `comfort_power`, `green_share`, `solar_mode`. |
 
 The MQTT client id is derived from the charger host, so several add-on
@@ -207,11 +259,11 @@ reads the charger's transaction history after a vehicle connects and picks the
 card of the transaction that belongs to this plug-in:
 
 1. While no vehicle is connected, the newest transaction record is remembered
-   as a baseline.
+   as a baseline. If reading it fails, it is retried every minute.
 2. When a vehicle connects, the add-on checks for a newer transaction for up
    to three minutes (at most every 15 seconds).
 3. The card found is published to *Last RFID card* and *RFID card scan*, and if
-   it is listed in `uid_vehicle_map`, the vehicle is assigned to the evcc
+   it is listed in `evcc.vehicles`, the vehicle is assigned to the evcc
    loadpoint. Unknown cards are ignored; evcc errors other than HTTP 429 and
    5xx are not retried.
 
@@ -232,7 +284,8 @@ for the next session instead of risking an old card.
 
 ## Troubleshooting
 
-- **No entities** – check the add-on log. Verify the charger host, port and
+- **No entities** – check the add-on log. `MQTT broker … refused the connection`
+  means the broker rejected `mqtt.username` / `mqtt.password`. Verify the charger host, port and
   credentials (set `log_level: debug` for details), and that the MQTT integration uses the same discovery prefix.
 - **`static load balancing is on, but this station is not licensed for it`** – the charger has no load-balancing licence. Set `solar_controls` to `false`: the add-on then stops polling load balancing (fewer connections to the charger) and hides Comfort power, Green share and Charging mode. Without that, each distinct `alfenctl` warning is logged once per hour and repeats go to debug level.
 - **Entities flip to unavailable now and then** – the log shows `cannot reach the charger … handshake operation timed out`. The charger drops TLS connections when busy (for example while the Alfen app or another client is connected). Raise `limits.offline_after`, and increase `limits.poll_interval` to reduce load.
@@ -241,7 +294,7 @@ for the next session instead of risking an old card.
   kept and the warning repeats; turn off `solar_controls` to hide them.
 - **Everything unavailable** – the charger could not be polled; see the log
   for the reason. *Last successful poll* shows when it last worked.
-- **evcc vehicle not assigned** – the UID is not in `uid_vehicle_map`, the
+- **evcc vehicle not assigned** – the UID is not in `evcc.vehicles`, the
   vehicle name is not evcc's internal name (HTTP 404 in the log), or the card
   was not recorded as a transaction.
 
@@ -255,6 +308,10 @@ for the next session instead of risking an old card.
 - RFID is derived from transactions: rejected scans and cards the charger does
   not record cannot be identified, and a short authorisation can fall between
   polls.
+- The charger log is read every sixth poll. When the charger writes more than
+  an hour of log in between (or its clock is more than an hour behind), lines
+  can be missed. Log categories are keyword based and not verified against
+  every firmware's wording.
 - Only one socket is controlled per add-on instance (`charger.socket`); status
   of both sockets is published.
 
@@ -275,7 +332,7 @@ audit and [`CHANGELOG.md`](CHANGELOG.md) for changes.
 ## Credits and license
 
 The `ace2mqtt` add-on is maintained by [tarbax](https://github.com/tarbax)
-and is licensed under EUPL-1.2.
+and is licensed under [EUPL-1.2](../LICENSE).
 
 The add-on uses [`alfenctl`](https://github.com/pbasista/alfenctl) for Alfen
 charger communication and its command-line interface. It is installed separately

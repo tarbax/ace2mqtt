@@ -31,10 +31,24 @@ STOP = threading.Event()
 # example from the Alfen app) are picked up every Nth poll, own writes at once.
 CONTROL_POLL_EVERY = 3
 RFID_RETRY_SECONDS = 15
+BASELINE_RETRY_SECONDS = 60
 MAX_BACKOFF_SECONDS = 30
 # alfenctl repeats the same warning on every call; log each distinct one once per hour.
 WARNING_REPEAT_SECONDS = 3600
 WARNING_LAST_LOGGED = {}
+# The charger's own event log (GET /api/log via `alfenctl log`) is read every
+# Nth poll. The window is generous so a charger clock running behind the
+# add-on does not hide lines; record ids filter out lines already handled.
+# Poll 1, 7, 13, ... never coincides with the control readbacks (0, 3, 6, ...).
+CHARGER_LOG_POLL_EVERY = 6
+CHARGER_LOG_POLL_OFFSET = 1
+CHARGER_LOG_WINDOW = "1h"
+# Handled records to remember beyond those in the current read.
+CHARGER_LOG_REMEMBER = 5000
+# A persisting fault repeats the same line; raise at most one event per period.
+CHARGER_LOG_REPEAT_SECONDS = 600
+# Home Assistant rejects sensor states longer than 255 characters.
+MAX_STATE_LENGTH = 255
 
 def clean_id(value):
     return re.sub(r"[^a-z0-9_]+", "_", value.lower()).strip("_") or "value"
@@ -83,6 +97,7 @@ def normalize_options(raw):
             vehicles[str(entry["uid"]).strip()] = str(entry["vehicle"]).strip()
     cfg["uid_vehicle_map"] = vehicles
     cfg["solar_controls"] = raw.get("solar_controls", True) is not False
+    cfg["charger_log"] = raw.get("charger_log", True) is not False
     cfg["log_level"] = str(raw.get("log_level") or "info").lower()
     return cfg
 
@@ -385,7 +400,172 @@ def handle_command(cfg, topic, payload, retained=False):
         run_alfen(cfg, "lb", "set", "--solar-mode", SOLAR_MODE_VALUES[mode])
         LOG.info("Alfen charging mode set to %s", mode)
         return mode
-    LOG.debug("Onbekend MQTT-commando genegeerd")
+    LOG.debug("Ignored unknown MQTT command")
+
+# --- Charger event log -------------------------------------------------------------------
+
+# `<id>_<ISO-8601>Z:<TYPE>:<source file>:<source line>:<text>` (alfenctl logs.py).
+CHARGER_LOG_RE = re.compile(
+    r"^(?P<id>\d{1,20})_(?P<time>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z"
+    r"(?::(?P<kind>[A-Z]+):(?P<source>[^:]*):(?P<line>\d+))?:?(?P<message>.*)$", re.DOTALL)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# First matching category wins. Meter covers P1/DSMR and Modbus/TCP energy meters.
+CHARGER_LOG_CATEGORIES = (
+    ("meter", re.compile(r"\b(?:p1|dsmr|smr\d*|modbus\w*|mbus\w*|homewizard)\b|"
+                         r"(?<![a-z])(?:smart|power|energy|central|kwh|tcp|rtu)?[ _-]?meter", re.IGNORECASE)),
+    ("charging", re.compile(r"charging|transaction|session|mode ?3|\bcp\b|plug|vehicle|\bev\b|"
+                            r"authori[sz]|rfid|nfc", re.IGNORECASE)),
+    ("network", re.compile(r"ocpp|websocket|back ?office|network|wifi|wi-fi|ethernet|"
+                           r"\bgsm\b|modem|\bdns\b|\bntp\b|\btls\b|certificate", re.IGNORECASE)),
+)
+CHARGER_LOG_EVENT_KINDS = {"ERROR": "error", "WARNING": "warning"}
+CHARGER_LOG_SENSORS = (
+    # key, name, icon, selects which lines update the sensor
+    ("log_last_error", "Last charger error", "mdi:alert-circle-outline",
+     lambda line: line["kind"] == "ERROR"),
+    ("log_last_warning", "Last charger warning", "mdi:alert-outline",
+     lambda line: line["kind"] == "WARNING"),
+    ("log_last_meter_event", "Last meter log event", "mdi:meter-electric-outline",
+     lambda line: line["category"] == "meter" and line["kind"] not in ("COM", "CONSOLE")),
+    ("log_last_charging_event", "Last charging log event", "mdi:ev-station",
+     lambda line: line["category"] == "charging" and line["kind"] not in ("COM", "CONSOLE")),
+)
+
+def charger_log_category(text):
+    for name, pattern in CHARGER_LOG_CATEGORIES:
+        if pattern.search(text):
+            return name
+    return "other"
+
+def parse_charger_log(output):
+    """Parse `alfenctl log` output into dicts in its (chronological) order.
+
+    Lines without the record prefix continue the previous message. The output
+    order is kept: timestamps can run backwards right after a charger reboot.
+    """
+    lines = []
+    for raw in output.splitlines():
+        text = ANSI_RE.sub("", raw).rstrip()
+        if not text.strip():
+            continue
+        match = CHARGER_LOG_RE.match(text)
+        if not match:
+            if lines:
+                lines[-1]["message"] = f"{lines[-1]['message']} {text.strip()}".strip()
+            continue
+        lines.append({
+            "id": int(match["id"]),
+            "time": match["time"].split(".")[0] + "+00:00",
+            "kind": match["kind"] or "",
+            "source": f"{match['source']}:{match['line']}" if match["source"] else "",
+            "message": match["message"].strip(),
+        })
+    for line in lines:
+        line["category"] = charger_log_category(f"{line['source']} {line['message']}")
+    return lines
+
+class ChargerLog:
+    """Remember which log records were handled, so each line is reported once."""
+    def __init__(self):
+        self.seen = None  # None until the first read: that backlog only seeds the sensors
+        self.reported = {}
+        self.read_failed_at = None
+
+    def new_lines(self, lines):
+        backlog = self.seen is None
+        if backlog:
+            self.seen = {}
+        # Ids are buffer offsets that can be reused, hence the timestamp. Records
+        # stay remembered when a read misses them: a stale charger clock after a
+        # reboot can hide the whole window until the time is synchronised.
+        fresh = [line for line in lines if (line["id"], line["time"]) not in self.seen]
+        for line in lines:
+            key = (line["id"], line["time"])
+            self.seen.pop(key, None)
+            self.seen[key] = True
+        for key in list(self.seen)[:max(0, len(self.seen) - len(lines) - CHARGER_LOG_REMEMBER)]:
+            del self.seen[key]
+        return fresh, backlog
+
+    def is_repeat(self, line):
+        """Whether the same error or warning was already reported a short while ago."""
+        now = time.monotonic()
+        self.reported = {key: at for key, at in self.reported.items() if now - at < CHARGER_LOG_REPEAT_SECONDS}
+        key = (line["kind"], line["source"], line["message"])
+        if key in self.reported:
+            return True
+        self.reported[key] = now
+        return False
+
+    def read_failed(self, exc):
+        """Warn about a failing log read once per hour instead of on every attempt."""
+        now = time.monotonic()
+        if self.read_failed_at is not None and now - self.read_failed_at < WARNING_REPEAT_SECONDS:
+            LOG.debug("Reading the charger log failed: %s", exc)
+            return
+        self.read_failed_at = now
+        LOG.warning("Reading the charger log failed: %s; repeats are logged at debug level", exc)
+
+def publish_charger_log_discovery(client, cfg, device_id, device):
+    root = cfg["mqtt_topic_prefix"].strip("/")
+    prefix = cfg["discovery_prefix"].strip("/")
+    entities = [("sensor", key) for key, *_ in CHARGER_LOG_SENSORS] + [("event", "charger_log")]
+    if not cfg.get("charger_log", True):
+        for component, key in entities:
+            client.publish(f"{prefix}/{component}/{device_id}/{key}/config", "", qos=1, retain=True)
+        return
+    for key, name, icon, _select in CHARGER_LOG_SENSORS:
+        # No availability: the last log line stays meaningful while the charger is offline.
+        publish_config(client, cfg, "sensor", device_id, key, {
+            "name": name, "unique_id": f"{device_id}_{key}", "icon": icon,
+            "state_topic": f"{root}/state/{key}", "json_attributes_topic": f"{root}/state/{key}/attributes",
+            "entity_category": "diagnostic", "has_entity_name": True, "device": device})
+    publish_config(client, cfg, "event", device_id, "charger_log", {
+        "name": "Charger log", "unique_id": f"{device_id}_charger_log", "icon": "mdi:text-box-search-outline",
+        "state_topic": f"{root}/event/charger_log", "event_types": sorted(CHARGER_LOG_EVENT_KINDS.values()),
+        "entity_category": "diagnostic", "has_entity_name": True, "device": device,
+        **availability_fields(root)})
+
+def log_charger_line(line, repeat=False):
+    text = f"charger log [{line['category']}] {line['time']} {line['kind'] or '-'} {line['message']}"
+    if repeat:
+        LOG.debug("%s (repeat)", text)
+    elif line["kind"] == "ERROR":
+        LOG.warning("%s", text)
+    elif line["kind"] == "WARNING":
+        LOG.info("%s", text)
+    else:
+        LOG.debug("%s", text)
+
+def publish_charger_log(client, cfg, charger_log):
+    """Read new charger log lines and publish them as sensors, events and add-on log lines."""
+    try:
+        output = run_alfen(cfg, "log", "-", "--since", CHARGER_LOG_WINDOW, timeout=60)
+    except Exception as exc:
+        charger_log.read_failed(exc)
+        return False
+    charger_log.read_failed_at = None
+    lines, backlog = charger_log.new_lines(parse_charger_log(output))
+    root = cfg["mqtt_topic_prefix"].strip("/")
+    latest = {}
+    for line in lines:
+        if not backlog:
+            event_type = CHARGER_LOG_EVENT_KINDS.get(line["kind"])
+            repeat = event_type is not None and charger_log.is_repeat(line)
+            log_charger_line(line, repeat)
+            if event_type and not repeat:
+                client.publish(f"{root}/event/charger_log", json.dumps(
+                    {"event_type": event_type, **line}, ensure_ascii=False), qos=1, retain=False)
+        for key, _name, _icon, select in CHARGER_LOG_SENSORS:
+            if select(line):
+                latest[key] = line
+    for key, line in latest.items():
+        client.publish(f"{root}/state/{key}/attributes", json.dumps(line, ensure_ascii=False), qos=1, retain=True)
+        client.publish(f"{root}/state/{key}", (line["message"] or line["kind"] or "-")[:MAX_STATE_LENGTH],
+                       qos=1, retain=True)
+    if backlog:
+        LOG.info("Charger log: read %s recent lines; new lines are reported from now on", len(lines))
+    return True
 
 def subscribe_commands(client, cfg):
     root = cfg["mqtt_topic_prefix"].strip("/")
@@ -398,6 +578,15 @@ def mqtt_connected(client, cfg):
     cache = getattr(client, "ace_cache", None)
     if cache is not None:
         cache.reset()
+
+def on_connect(client, cfg, reason_code):
+    # connect() only opens the socket; the broker accepts or refuses the login here.
+    if reason_code.is_failure:
+        LOG.error("MQTT broker %s:%s refused the connection: %s; check mqtt.username and mqtt.password",
+                  cfg["mqtt_host"], cfg["mqtt_port"], reason_code)
+        return
+    LOG.info("Connected to MQTT broker %s:%s", cfg["mqtt_host"], cfg["mqtt_port"])
+    mqtt_connected(client, cfg)
 
 def on_message(client, cfg, message):
     try:
@@ -462,8 +651,8 @@ def connect_mqtt(cfg):
     commands = queue.Queue()
     client.ace_commands = commands
     threading.Thread(target=command_worker, args=(client, cfg, commands), daemon=True).start()
-    client.on_connect = lambda connected_client, _userdata, _flags, _reason, _properties: mqtt_connected(
-        connected_client, cfg)
+    client.on_connect = lambda connected_client, _userdata, _flags, reason_code, _properties: on_connect(
+        connected_client, cfg, reason_code)
     client.on_message = lambda _client, _userdata, message: commands.put(message)
     client.connect(cfg["mqtt_host"], int(cfg["mqtt_port"]), keepalive=60)
     client.loop_start()
@@ -593,6 +782,7 @@ def publish_discovery(client, cfg, state):
     device = device_info(cfg, device_id)
     publish_control_discovery(client, cfg, device_id, device)
     publish_poll_diagnostics(client, cfg, device_id, device)
+    publish_charger_log_discovery(client, cfg, device_id, device)
     current = set()
     for key, value in flatten(state).items():
         if value is None:
@@ -988,7 +1178,9 @@ class PollState:
         self.connected_at = None
         self.baseline_offset = None
         self.baseline_needed = True
+        self.next_baseline_try = 0
         self.polls = 0
+        self.charger_log = ChargerLog()
 
 def poll_once(client, cfg, poll):
     status = run_status(cfg)
@@ -1003,13 +1195,16 @@ def poll_once(client, cfg, poll):
         poll.baseline_needed = True
     elif not active and poll.session_active:
         poll.baseline_needed = True
+        poll.next_baseline_try = 0
     poll.session_active = active
     if active and not poll.rfid_handled and now < poll.rfid_deadline and now >= poll.next_rfid_try:
         poll.rfid_handled = publish_latest_rfid_id(client, cfg, poll.connected_at, poll.baseline_offset)
         poll.next_rfid_try = now + RFID_RETRY_SECONDS
-    elif not active and poll.baseline_needed:
+    elif not active and poll.baseline_needed and now >= poll.next_baseline_try:
+        # Without a baseline the next card cannot be recognised, so keep trying.
         poll.baseline_offset = read_transaction_offset(cfg)
-        poll.baseline_needed = False
+        poll.baseline_needed = poll.baseline_offset is None
+        poll.next_baseline_try = now + BASELINE_RETRY_SECONDS
     if poll.polls % CONTROL_POLL_EVERY == 0:
         publish_current_readback(client, cfg)
         if cfg.get("solar_controls", True):
@@ -1018,6 +1213,8 @@ def poll_once(client, cfg, poll):
             publish_green_share_readback(client, cfg)
         publish_socket_readback(client, cfg)
         publish_override_readback(client, cfg)
+    if cfg.get("charger_log", True) and poll.polls % CHARGER_LOG_POLL_EVERY == CHARGER_LOG_POLL_OFFSET:
+        publish_charger_log(client, cfg, poll.charger_log)
     poll.polls += 1
     client.publish(f"{cfg['mqtt_topic_prefix'].strip('/')}/state/last_poll",
                    datetime.now().astimezone().isoformat(timespec="seconds"), qos=1, retain=True)
@@ -1051,7 +1248,7 @@ def main():
         try:
             if client is None:
                 client = connect_mqtt(cfg)
-                LOG.info("Connected to MQTT; polling Alfen status from %s", cfg["charger_host"])
+                LOG.info("Polling Alfen status from %s", cfg["charger_host"])
             poll_once(client, cfg, poll)
             if failures:
                 LOG.info("Polling recovered")
